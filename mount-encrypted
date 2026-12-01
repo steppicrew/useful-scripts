@@ -1,11 +1,43 @@
 #!/bin/bash
+# Unlock and mount a LUKS-encrypted disk, identified by its serial number.
+#
+# Usage: mount-encrypted <serial>
+#
+# Works whether the LUKS container is a partition (e.g. sda1) or the whole
+# disk (e.g. sdd): the first crypto_LUKS device on that disk is used.
 
-serial="$1"
+set -euo pipefail
 
-device="/dev/$( udisksctl status | grep "$serial" | perl -ne 'print $1 if /\b(sd.\d?)\b/' )1"
+serial="${1:?Usage: $(basename "$0") <serial>}"
 
-mapper_device="$( udisksctl unlock -b "$device" | perl -ne 'print $1 if /as (\/dev\/dm\S+)\b/' )"
+# Find the disk whose serial matches (substring match, must be unique)
+mapfile -t disks < <(lsblk -dnpo PATH,SERIAL | awk -v s="$serial" 'index($2, s) { print $1 }')
+case ${#disks[@]} in
+    0) echo "No disk with serial '$serial' found." >&2; exit 1 ;;
+    1) disk="${disks[0]}" ;;
+    *) echo "Serial '$serial' matches several disks: ${disks[*]}" >&2; exit 1 ;;
+esac
 
-udisksctl mount -b "$mapper_device"
+# The LUKS container: the disk itself or one of its partitions
+luks_device="$(lsblk -nrpo PATH,FSTYPE "$disk" | awk '$2 == "crypto_LUKS" { print $1; exit }')"
+if [[ -z "$luks_device" ]]; then
+    echo "No LUKS container found on $disk." >&2
+    exit 1
+fi
 
-# udisksctl lock -b "$device"
+mapper_of() {
+    lsblk -nrpo PATH,TYPE "$luks_device" | awk '$2 == "crypt" { print $1; exit }'
+}
+
+mapper_device="$(mapper_of)"
+if [[ -z "$mapper_device" ]]; then
+    udisksctl unlock -b "$luks_device"
+    udevadm settle
+    mapper_device="$(mapper_of)"
+fi
+
+if [[ -n "$(lsblk -nro MOUNTPOINTS "$mapper_device")" ]]; then
+    echo "$mapper_device is already mounted at $(lsblk -nro MOUNTPOINTS "$mapper_device")."
+else
+    udisksctl mount -b "$mapper_device"
+fi
